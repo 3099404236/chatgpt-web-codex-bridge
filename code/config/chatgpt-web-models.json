@@ -1,0 +1,60 @@
+{
+  "models": [
+    {
+      "slug": "chatgpt-web",
+      "display_name": "ChatGPT Web Bridge",
+      "description": "Experimental local Codex provider backed by an existing ChatGPT web session.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Faster work for simple tasks"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for everyday coding"
+        },
+        {
+          "effort": "high",
+          "description": "More reasoning for complex tasks"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 0,
+      "availability_nux": null,
+      "upgrade": null,
+      "base_instructions": "You are a coding agent working in the user's local Codex workspace. Inspect files before changing them, use the native apply_patch tool for text edits, use shell commands for inspection and verification, and do not claim success until tool results confirm it.",
+      "model_messages": {
+        "instructions_template": "You are a coding agent working in the user's local Codex workspace. Inspect files before changing them, use the native apply_patch tool for text edits, use shell commands for inspection and verification, and do not claim success until tool results confirm it.\n\n{{ personality }}",
+        "instructions_variables": {
+          "personality_default": "",
+          "personality_friendly": "",
+          "personality_pragmatic": ""
+        },
+        "approvals": null
+      },
+      "include_skills_usage_instructions": false,
+      "supports_reasoning_summaries": false,
+      "supports_reasoning_summary_parameter": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": "freeform",
+      "web_search_tool_type": "text",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_parallel_tool_calls": false,
+      "context_window": 128000,
+      "max_context_window": 128000,
+      "auto_compact_token_limit": null,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ]
+    }
+  ]
+}

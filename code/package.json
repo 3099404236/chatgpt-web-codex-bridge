@@ -1,0 +1,16 @@
+{
+  "name": "chatgpt-web-codex-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Experimental local bridge that presents ChatGPT Web as a minimal Responses API provider for Codex.",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test",
+    "check": "node --check src/server.mjs && node --check src/chatgpt-browser.mjs && node --check src/responses.mjs && node --check src/tool-protocol.mjs && node --check scripts/apply-patch-fallback.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.61.1",
+    "yaml": "^2.9.0"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "title": "ChatGPT Web to Codex Responses API Experimental Bridge",
+  "upload_type": "software",
+  "description": "A local Windows bridge that exposes an authenticated ChatGPT Web session through a minimal Responses API interface for Codex experiments.",
+  "creators": [
+    {
+      "name": "3099404236",
+      "affiliation": "Independent developer"
+    }
+  ],
+  "access_right": "open",
+  "license": "cc-by-4.0",
+  "version": "v0.1.0-draft",
+  "keywords": [
+    "Codex",
+    "Responses API",
+    "ChatGPT Web",
+    "browser automation"
+  ]
+}

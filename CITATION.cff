@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this project, please cite it using the metadata below."
+title: "ChatGPT Web to Codex Responses API Experimental Bridge"
+authors:
+  - family-names: "3099404236"
+    given-names: "GitHub user"
+date-released: "2026-07-15"
+license: "CC-BY-4.0"
+url: "https://github.com/3099404236/chatgpt-web-codex-bridge"

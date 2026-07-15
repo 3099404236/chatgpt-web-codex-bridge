@@ -1,0 +1,20 @@
+model = "chatgpt-web"
+model_provider = "chatgpt_web"
+approval_policy = "on-request"
+sandbox_mode = "danger-full-access"
+web_search = "disabled"
+
+[features]
+apps = false
+multi_agent = false
+plugins = false
+
+[model_providers.chatgpt_web]
+name = "ChatGPT Web Bridge"
+base_url = "http://127.0.0.1:8766/v1"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+stream_idle_timeout_ms = 900000
+supports_websockets = false
