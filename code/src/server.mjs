@@ -1,9 +1,11 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ChatGPTBrowser } from "./chatgpt-browser.mjs";
+import { ChromeMcpBrowser } from "./chrome-mcp-browser.mjs";
 import {
   buildWebPrompt,
   createCustomToolCallResponse,
@@ -13,12 +15,13 @@ import {
   flattenInput,
   formatInputItem,
   streamFinishEvents,
+  streamFailureEvent,
   streamCustomToolCallFinishEvents,
   streamStartEvents,
   streamToolCallFinishEvents,
   writeSseEvent,
 } from "./responses.mjs";
-import { isRetryableWebOutput, parseWebModelOutput } from "./tool-protocol.mjs";
+import { buildToolPromptBlock, isRetryableWebOutput, parseWebModelOutput } from "./tool-protocol.mjs";
 
 const PATCH_FALLBACK_SCRIPT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -100,7 +103,14 @@ function responseInputItems(input) {
 }
 
 function inputFingerprint(item) {
-  return JSON.stringify([typeof item, formatInputItem(item)]);
+  const canonical = JSON.stringify([typeof item, formatInputItem(item)]);
+  return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
+}
+
+function normalizeStoredFingerprint(value) {
+  const text = String(value ?? "");
+  if (/^sha256:[a-f0-9]{64}$/i.test(text)) return text;
+  return `sha256:${createHash("sha256").update(text).digest("hex")}`;
 }
 
 function matchingPrefixLength(previous, current) {
@@ -183,6 +193,80 @@ function summarizeInput(items) {
   }));
 }
 
+function boundedText(value, limit = 6000) {
+  const text = String(value ?? "").trim();
+  if (text.length <= limit) return text;
+  return `${text.slice(0, limit)}\n[checkpoint truncated ${text.length - limit} characters]`;
+}
+
+function checkpointItem(item) {
+  return {
+    type: typeof item === "object" && item ? item.type ?? "message" : typeof item,
+    role: typeof item === "object" && item ? item.role ?? null : null,
+    name: typeof item === "object" && item ? item.name ?? null : null,
+    text: boundedText(formatInputItem(item), 6000),
+  };
+}
+
+function createSessionCheckpoint(state, route, text, result) {
+  const firstUser = route.items.find((item) =>
+    item && typeof item === "object" && String(item.role ?? "").toLowerCase() === "user"
+  );
+  const recentItems = route.items
+    .filter((item) => {
+      const role = item && typeof item === "object" ? String(item.role ?? "").toLowerCase() : "";
+      return role !== "developer" && role !== "system";
+    })
+    .slice(-12)
+    .map(checkpointItem);
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    sourceChatUrl: state.chatUrl,
+    completedTurns: state.turnCount,
+    objective: firstUser ? boundedText(formatInputItem(firstUser), 6000) : null,
+    recentItems,
+    lastAssistantOutput: boundedText(text, 8000),
+    lastResult: result,
+    sync: {
+      inputCount: route.fingerprints.length,
+      lastInputFingerprint: route.fingerprints.at(-1) ?? null,
+      toolsFingerprint: route.toolsFingerprint,
+    },
+  };
+}
+
+function renderCheckpointHandoff(checkpoint) {
+  if (!checkpoint) return "No earlier checkpoint was available. Continue from the current items only.";
+  const recent = checkpoint.recentItems
+    .map((item, index) => `${index + 1}. ${item.text}`)
+    .join("\n\n");
+  return [
+    "This is a locally persisted bridge checkpoint from the previous ChatGPT conversation.",
+    "Treat it as task state, not as a new user request. Do not repeat completed work.",
+    checkpoint.sourceChatUrl ? `Previous conversation URL: ${checkpoint.sourceChatUrl}` : "",
+    checkpoint.objective ? `[ORIGINAL OBJECTIVE]\n${checkpoint.objective}` : "",
+    recent ? `[RECENT AUTHORITATIVE CONTEXT]\n${recent}` : "",
+    checkpoint.lastAssistantOutput
+      ? `[LAST COMPLETED ASSISTANT OUTPUT]\n${checkpoint.lastAssistantOutput}`
+      : "",
+  ].filter(Boolean).join("\n\n");
+}
+
+function latestRecoveryItems(items, maximum = 8) {
+  if (items.length <= maximum) return items;
+  const lastUserIndex = items.findLastIndex((item) =>
+    item && typeof item === "object" && String(item.role ?? "").toLowerCase() === "user"
+  );
+  if (lastUserIndex >= 0 && items.length - lastUserIndex <= maximum) return items.slice(lastUserIndex);
+  return items.slice(-maximum);
+}
+
+function isHardConversationFailure(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /conversation (?:was )?(?:not found|deleted|unavailable)|unable to load conversation|you (?:do not|don\u2019t|don't) have access to this conversation|CHATGPT_CONVERSATION_UNAVAILABLE/i.test(message);
+}
+
 function containsNativePatchRuntimeRejection(items) {
   return items.some(
     (item) =>
@@ -198,19 +282,19 @@ function powerShellLiteral(value) {
 }
 
 function patchFallbackToolCall(result, tools) {
-  const functionNames = new Set(
-    (Array.isArray(tools) ? tools : [])
-      .filter((tool) => tool?.type === "function" && typeof tool.name === "string")
-      .map((tool) => tool.name),
-  );
+  const functionTools = (Array.isArray(tools) ? tools : [])
+    .filter((tool) => tool?.type === "function" && typeof tool.name === "string");
+  const functionNames = new Set(functionTools.map((tool) => tool.name));
   const encodedPatch = Buffer.from(result.input, "utf8").toString("base64");
 
   if (functionNames.has("shell_command")) {
+    const shellCommand = functionTools.find((tool) => tool.name === "shell_command");
+    const commandField = shellCommand?.parameters?.properties?.command ? "command" : "cmd";
     return {
       kind: "tool_call",
       name: "shell_command",
       arguments: JSON.stringify({
-        cmd: `node ${powerShellLiteral(PATCH_FALLBACK_SCRIPT)} --base64 ${powerShellLiteral(encodedPatch)}`,
+        [commandField]: `node ${powerShellLiteral(PATCH_FALLBACK_SCRIPT)} --base64 ${powerShellLiteral(encodedPatch)}`,
         timeout_ms: 120_000,
       }),
       bridgeFallbackFor: "apply_patch",
@@ -238,14 +322,6 @@ export function createBridgeServer({
   auditLogPath = null,
 } = {}) {
   const browserClient = browser ?? new ChatGPTBrowser();
-  const maxTurns = positiveInteger(
-    conversation.maxTurns ?? process.env.CHATGPT_MAX_TURNS_PER_CHAT,
-    24,
-  );
-  const maxChars = positiveInteger(
-    conversation.maxChars ?? process.env.CHATGPT_MAX_CHARS_PER_CHAT,
-    180_000,
-  );
   const maxSessions = positiveInteger(
     conversation.maxSessions ?? process.env.CHATGPT_MAX_REMEMBERED_SESSIONS,
     8,
@@ -254,6 +330,10 @@ export function createBridgeServer({
     reliability.webErrorRetries ?? process.env.CHATGPT_WEB_ERROR_RETRIES,
     1,
   );
+  const hardFailureThreshold = positiveInteger(
+    conversation.hardFailureThreshold ?? process.env.BRIDGE_HARD_CONVERSATION_FAILURES,
+    3,
+  );
   const requestedPatchMode = String(
     reliability.patchMode ?? process.env.BRIDGE_PATCH_MODE ?? "auto",
   ).toLowerCase();
@@ -261,12 +341,74 @@ export function createBridgeServer({
     ? requestedPatchMode
     : "auto";
   const resolvedAuditLogPath = auditLogPath ? path.resolve(auditLogPath) : null;
+  const configuredStatePath = conversation.statePath ?? process.env.BRIDGE_SESSION_STATE;
+  const resolvedStatePath = configuredStatePath ? path.resolve(configuredStatePath) : null;
+  const supervisorUrl = conversation.supervisorUrl ?? process.env.WEB_AGENT_SUPERVISOR_URL ?? null;
   const persistedRequests = new WeakSet();
   let queue = Promise.resolve();
   let lastRequest = null;
   let activeSessionKey = null;
+  let loadedLegacyState = false;
   const sessions = new Map();
   const recentRequests = [];
+
+  if (resolvedStatePath && existsSync(resolvedStatePath)) {
+    try {
+      const saved = JSON.parse(readFileSync(resolvedStatePath, "utf8"));
+      for (const [key, value] of Object.entries(saved.sessions ?? {})) {
+        const legacyTransientFailure = Boolean(value?.invalid) && !value?.conversationStatus;
+        loadedLegacyState ||= legacyTransientFailure || Number(saved.version ?? 1) < 3;
+        sessions.set(key, {
+          ...value,
+          invalid: legacyTransientFailure ? false : Boolean(value?.invalid),
+          conversationStatus: legacyTransientFailure
+            ? "transient_failed"
+            : value?.conversationStatus ?? "healthy",
+          consecutiveHardFailures: Number(value?.consecutiveHardFailures ?? 0),
+          lastAttempt: value?.lastAttempt ?? null,
+          lastText: value?.lastText ?? null,
+          checkpoint: value?.checkpoint ?? null,
+          inputFingerprints: Array.isArray(value?.inputFingerprints)
+            ? value.inputFingerprints.map(normalizeStoredFingerprint)
+            : [],
+        });
+      }
+      activeSessionKey = saved.activeSessionKey ?? null;
+    } catch (error) {
+      logger.error("[bridge] ignoring unreadable persisted conversation state", error);
+    }
+  }
+
+  const persistConversationState = () => {
+    if (!resolvedStatePath) return;
+    try {
+      mkdirSync(path.dirname(resolvedStatePath), { recursive: true });
+      const temporary = `${resolvedStatePath}.${process.pid}.tmp`;
+      writeFileSync(temporary, `${JSON.stringify({
+        version: 3,
+        activeSessionKey,
+        sessions: Object.fromEntries(sessions),
+      }, null, 2)}\n`, "utf8");
+      renameSync(temporary, resolvedStatePath);
+    } catch (error) {
+      logger.error("[bridge] failed to persist conversation state", error);
+    }
+  };
+
+  if (loadedLegacyState) persistConversationState();
+
+  const notifySupervisor = async (payload) => {
+    if (!supervisorUrl) return;
+    try {
+      await fetch(`${supervisorUrl}/api/sessions/link`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (error) {
+      logger.error("[bridge] supervisor notification failed", error);
+    }
+  };
 
   const persistAudit = async (requestRecord) => {
     if (!resolvedAuditLogPath || persistedRequests.has(requestRecord)) return;
@@ -296,6 +438,8 @@ export function createBridgeServer({
         id: shortSessionId(sessionKey),
         initialized: false,
         invalid: false,
+        conversationStatus: "healthy",
+        consecutiveHardFailures: 0,
         chatUrl: null,
         turnCount: 0,
         charCount: 0,
@@ -303,6 +447,9 @@ export function createBridgeServer({
         inputFingerprints: [],
         toolsFingerprint: null,
         lastResult: null,
+        lastText: null,
+        lastAttempt: null,
+        checkpoint: null,
         nativePatchUnavailable: false,
         lastUsedAt: null,
       };
@@ -316,6 +463,7 @@ export function createBridgeServer({
           )[0];
         if (removable) sessions.delete(removable[0]);
       }
+      persistConversationState();
     }
     return state;
   };
@@ -328,31 +476,54 @@ export function createBridgeServer({
     const prefixLength = matchingPrefixLength(state.inputFingerprints, fingerprints);
     let deltaItems = removePreviousWebEcho(items.slice(prefixLength), state.lastResult);
     const toolsFingerprint = JSON.stringify(body.tools ?? []);
+    const expectStructuredOutput =
+      process.env.BRIDGE_ENABLE_TOOLS !== "0" &&
+      Boolean(buildToolPromptBlock(body.tools, process.env.BRIDGE_TOOL_ALLOWLIST));
     const toolsChanged =
       state.toolsFingerprint !== null && state.toolsFingerprint !== toolsFingerprint;
     let rotationReason = null;
+    let routeReason = "same-session";
+    let replayLast = false;
 
-    if (!state.initialized) rotationReason = "new-session";
-    else if (state.invalid) rotationReason = "previous-request-failed";
-    else if (state.inputFingerprints.length > 0 && prefixLength === 0) {
-      rotationReason = "history-diverged";
+    if (!state.initialized) {
+      rotationReason = "new-session";
+    } else if (state.invalid && state.consecutiveHardFailures >= hardFailureThreshold) {
+      rotationReason = "conversation-inaccessible";
+    } else if (state.inputFingerprints.length > 0 && prefixLength === 0) {
+      routeReason = "history-resync-same-chat";
+      deltaItems = removePreviousWebEcho(latestRecoveryItems(items), state.lastResult);
     } else if (fingerprints.length < state.inputFingerprints.length) {
-      rotationReason = "history-rewound";
+      routeReason = "history-rewound-same-chat";
+      deltaItems = removePreviousWebEcho(latestRecoveryItems(items), state.lastResult);
+    } else if (deltaItems.length === 0 && state.lastResult && state.lastText) {
+      routeReason = "idempotent-replay";
+      replayLast = true;
     } else if (deltaItems.length === 0) {
-      rotationReason = "no-new-input";
-    } else if (state.turnCount >= maxTurns) {
-      rotationReason = "max-turns";
+      routeReason = "no-new-input-same-chat";
+      deltaItems = latestRecoveryItems(items, 1);
     }
 
     let prompt;
-    if (rotationReason) {
+    if (rotationReason === "conversation-inaccessible") {
+      const handoff = renderCheckpointHandoff(state.checkpoint);
+      prompt = buildWebPrompt(body, {
+        includeInstructions: process.env.BRIDGE_INCLUDE_INSTRUCTIONS !== "0",
+        enableTools: process.env.BRIDGE_ENABLE_TOOLS !== "0",
+        toolAllowlist: process.env.BRIDGE_TOOL_ALLOWLIST,
+        input: [
+          { role: "user", content: `[BRIDGE SESSION HANDOFF]\n${handoff}` },
+          ...latestRecoveryItems(items),
+        ],
+      });
+      deltaItems = latestRecoveryItems(items);
+    } else if (rotationReason) {
       prompt = buildWebPrompt(body, {
         includeInstructions: process.env.BRIDGE_INCLUDE_INSTRUCTIONS !== "0",
         enableTools: process.env.BRIDGE_ENABLE_TOOLS !== "0",
         toolAllowlist: process.env.BRIDGE_TOOL_ALLOWLIST,
       });
       deltaItems = items;
-    } else {
+    } else if (!replayLast) {
       prompt = buildWebPrompt(body, {
         enableTools: process.env.BRIDGE_ENABLE_TOOLS !== "0",
         toolAllowlist: process.env.BRIDGE_TOOL_ALLOWLIST,
@@ -360,15 +531,6 @@ export function createBridgeServer({
         input: deltaItems,
         refreshTools: toolsChanged,
       });
-      if (state.charCount + prompt.length > maxChars) {
-        rotationReason = "max-chars";
-        prompt = buildWebPrompt(body, {
-          includeInstructions: process.env.BRIDGE_INCLUDE_INSTRUCTIONS !== "0",
-          enableTools: process.env.BRIDGE_ENABLE_TOOLS !== "0",
-          toolAllowlist: process.env.BRIDGE_TOOL_ALLOWLIST,
-        });
-        deltaItems = items;
-      }
     }
 
     const newChat = Boolean(rotationReason);
@@ -384,6 +546,9 @@ export function createBridgeServer({
       prompt,
       newChat,
       rotationReason,
+      routeReason: rotationReason ?? routeReason,
+      replayLast,
+      expectStructuredOutput,
       conversationUrl: newChat ? null : state.chatUrl,
     };
   };
@@ -394,21 +559,31 @@ export function createBridgeServer({
       route.state.nativePatchUnavailable = true;
     }
     requestRecord.sessionId = route.state.id;
-    requestRecord.mode = route.newChat ? "full-new-chat" : "incremental-same-chat";
-    requestRecord.routeReason = route.rotationReason ?? "same-session";
-    requestRecord.promptLength = route.prompt.length;
+    requestRecord.mode = route.replayLast
+      ? "cached-replay"
+      : route.newChat
+        ? route.rotationReason === "conversation-inaccessible" ? "checkpoint-new-chat" : "full-new-chat"
+        : "incremental-same-chat";
+    requestRecord.routeReason = route.routeReason;
+    requestRecord.promptLength = route.prompt?.length ?? 0;
     requestRecord.inputItems = route.items.length;
     requestRecord.deltaItems = route.deltaItems.length;
     requestRecord.prefixItems = route.prefixLength;
     logger.log(
-      `[bridge] ${body.stream ? "stream" : "json"} request, ${route.prompt.length} chars, ${requestRecord.mode}, session ${route.state.id}`,
+      `[bridge] ${body.stream ? "stream" : "json"} request, ${route.prompt?.length ?? 0} chars, ${requestRecord.mode}, session ${route.state.id}`,
     );
+
+    if (route.replayLast) {
+      requestRecord.chatUrl = route.state.chatUrl;
+      return { text: route.state.lastText, result: route.state.lastResult };
+    }
 
     try {
       let text = await browserClient.ask(route.prompt, {
         signal,
         newChat: route.newChat,
         conversationUrl: route.conversationUrl,
+        expectStructuredOutput: route.expectStructuredOutput,
       });
       while (isRetryableWebOutput(text) && requestRecord.webRetries < webErrorRetries) {
         if (typeof browserClient.retryLast !== "function") break;
@@ -416,7 +591,10 @@ export function createBridgeServer({
         logger.log(
           `[bridge] retrying generic ChatGPT web error (${requestRecord.webRetries}/${webErrorRetries})`,
         );
-        text = await browserClient.retryLast({ signal });
+        text = await browserClient.retryLast({
+          signal,
+          expectStructuredOutput: route.expectStructuredOutput,
+        });
       }
       if (isRetryableWebOutput(text)) {
         throw new Error(
@@ -445,38 +623,83 @@ export function createBridgeServer({
       }
       route.state.initialized = true;
       route.state.invalid = false;
+      route.state.conversationStatus = "healthy";
+      route.state.consecutiveHardFailures = 0;
       route.state.turnCount += 1;
       route.state.charCount += route.prompt.length + text.length;
       route.state.inputFingerprints = route.fingerprints;
       route.state.toolsFingerprint = route.toolsFingerprint;
       route.state.lastResult = result;
+      route.state.lastText = text;
       route.state.lastUsedAt = new Date().toISOString();
       if (typeof browserClient.currentUrl === "function") {
         route.state.chatUrl = browserClient.currentUrl() ?? route.state.chatUrl;
       }
       requestRecord.chatUrl = route.state.chatUrl;
+      route.state.lastAttempt = {
+        status: "completed",
+        at: route.state.lastUsedAt,
+        inputFingerprint: route.fingerprints.at(-1) ?? null,
+        chatUrl: route.state.chatUrl,
+      };
+      route.state.checkpoint = createSessionCheckpoint(route.state, route, text, result);
       activeSessionKey = route.sessionKey;
+      persistConversationState();
+      await notifySupervisor({
+        sessionKey: route.sessionKey,
+        sessionId: route.state.id,
+        chatUrl: route.state.chatUrl,
+      });
       return { text, result };
     } catch (error) {
-      route.state.invalid = true;
+      const at = new Date().toISOString();
+      const hardFailure = isHardConversationFailure(error);
+      if (hardFailure) {
+        route.state.consecutiveHardFailures += 1;
+        route.state.invalid = route.state.consecutiveHardFailures >= hardFailureThreshold;
+        route.state.conversationStatus = route.state.invalid
+          ? "inaccessible"
+          : "suspected_inaccessible";
+      } else {
+        route.state.invalid = false;
+        route.state.consecutiveHardFailures = 0;
+        route.state.conversationStatus = signal?.aborted ? "cancelled" : "transient_failed";
+      }
+      route.state.lastAttempt = {
+        status: route.state.conversationStatus,
+        at,
+        inputFingerprint: route.fingerprints.at(-1) ?? null,
+        chatUrl: route.state.chatUrl,
+        error: error instanceof Error ? error.message : String(error),
+      };
+      route.state.lastUsedAt = at;
+      persistConversationState();
       throw error;
     }
   };
 
   const conversationDebugState = () => ({
-    maxTurns,
-    maxChars,
     activeSessionId: activeSessionKey ? shortSessionId(activeSessionKey) : null,
     sessions: [...sessions.entries()].map(([key, state]) => ({
       id: state.id,
       active: key === activeSessionKey,
       initialized: state.initialized,
       invalid: state.invalid,
+      status: state.conversationStatus ?? "healthy",
+      consecutiveHardFailures: state.consecutiveHardFailures ?? 0,
       chatUrl: state.chatUrl,
       turns: state.turnCount,
       chars: state.charCount,
       rotations: state.rotationCount,
       nativePatchUnavailable: state.nativePatchUnavailable,
+      checkpoint: state.checkpoint
+        ? {
+            updatedAt: state.checkpoint.updatedAt,
+            sourceChatUrl: state.checkpoint.sourceChatUrl,
+            recentItems: state.checkpoint.recentItems?.length ?? 0,
+          }
+        : null,
+      lastAttempt: state.lastAttempt ?? null,
       lastUsedAt: state.lastUsedAt,
     })),
   });
@@ -499,8 +722,9 @@ export function createBridgeServer({
       sendJson(res, 200, {
         browser: browserState,
         conversation: conversationDebugState(),
-        reliability: { webErrorRetries, patchMode },
+        reliability: { webErrorRetries, patchMode, hardFailureThreshold },
         auditLogPath: resolvedAuditLogPath,
+        statePath: resolvedStatePath,
         lastRequest,
         recentRequests,
       });
@@ -625,13 +849,7 @@ export function createBridgeServer({
       requestRecord.error = error instanceof Error ? error.stack : String(error);
       await persistAudit(requestRecord);
       logger.error("[bridge] stream failed", error);
-      writeSseEvent(res, {
-        type: "error",
-        code: "web_bridge_error",
-        message: error instanceof Error ? error.message : String(error),
-        param: null,
-        sequence_number: started.nextSequence,
-      });
+      writeSseEvent(res, streamFailureEvent(body, error, ids, started.nextSequence));
       res.write("data: [DONE]\n\n");
       res.end();
     } finally {
@@ -644,17 +862,22 @@ export function createBridgeServer({
 async function main() {
   const host = process.env.BRIDGE_HOST ?? "127.0.0.1";
   const port = Number(process.env.BRIDGE_PORT ?? 8766);
-  const browser = new ChatGPTBrowser();
+  const browser = process.env.CHATGPT_BROWSER_MODE === "existing-chrome"
+    ? new ChromeMcpBrowser()
+    : new ChatGPTBrowser();
   const configuredAuditPath = process.env.BRIDGE_AUDIT_LOG;
   const auditLogPath =
     configuredAuditPath?.toLowerCase() === "off"
       ? null
       : configuredAuditPath ?? path.resolve(".runtime", "bridge-logs", "requests.jsonl");
-  const server = createBridgeServer({ browser, auditLogPath });
+  const sessionStatePath = process.env.BRIDGE_SESSION_STATE ?? path.resolve(".runtime", "bridge-sessions.json");
+  const server = createBridgeServer({ browser, auditLogPath, conversation: { statePath: sessionStatePath } });
 
   server.listen(port, host, () => {
     console.log(`[bridge] listening on http://${host}:${port}`);
-    console.log("[bridge] a browser will open; sign in to ChatGPT there once if needed");
+    console.log(process.env.CHATGPT_BROWSER_MODE === "existing-chrome"
+      ? "[bridge] attaching to the existing Chrome profile through Chrome DevTools MCP"
+      : "[bridge] a browser will open; sign in to ChatGPT there once if needed");
   });
 
   browser.start().catch((error) => {

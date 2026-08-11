@@ -1,6 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { buildToolPromptBlock } from "./tool-protocol.mjs";
 
+const COMPACT_AGENT_POLICY = [
+  "You are the reasoning model inside a Codex coding-agent client. Follow the user's current request and preserve useful task context.",
+  "Codex owns the filesystem, terminal, MCP, and patch tools. Use only tools listed in AVAILABLE TOOLS, request one tool call at a time, and wait for its result before claiming success.",
+  "Inspect relevant files before editing, prefer apply_patch for text changes, preserve unrelated user changes, and verify implementation work with proportionate tests.",
+  "Treat tool failures as failures, avoid destructive actions unless explicitly requested, never expose secrets, and give a concise final answer when the task is genuinely complete.",
+].join(" ");
+
+function compactDeveloperMessage(text) {
+  const normalized = String(text ?? "").trim();
+  const passthroughLimit = Number(process.env.BRIDGE_DEVELOPER_PASSTHROUGH_CHARS ?? 2400);
+  if (normalized.length <= passthroughLimit) return normalized;
+  return `${COMPACT_AGENT_POLICY}\n\n[Long Codex-internal developer policy compacted by the bridge: ${normalized.length} characters.]`;
+}
+
 function textFromContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -101,10 +115,20 @@ export function formatInputItem(item) {
   return fallback || JSON.stringify(item);
 }
 
-export function flattenInput(input) {
+export function flattenInput(input, { compactDeveloper = false } = {}) {
   if (typeof input === "string") return input;
-  if (!Array.isArray(input)) return formatInputItem(input);
-  return input.map(formatInputItem).filter(Boolean).join("\n\n");
+  const items = Array.isArray(input) ? input : [input];
+  let emittedDeveloperPolicy = false;
+  return items
+    .map((item) => {
+      const role = item && typeof item === "object" ? String(item.role ?? "").toLowerCase() : "";
+      if (!compactDeveloper || role !== "developer") return formatInputItem(item);
+      if (emittedDeveloperPolicy) return "";
+      emittedDeveloperPolicy = true;
+      return `[CLIENT AGENT POLICY]\n${compactDeveloperMessage(textFromContent(item.content))}`;
+    })
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export function buildWebPrompt(
@@ -116,6 +140,7 @@ export function buildWebPrompt(
     continuation = false,
     input = body.input,
     refreshTools = false,
+    compactDeveloper = true,
   } = {},
 ) {
   const toolBlock = enableTools ? buildToolPromptBlock(body.tools, toolAllowlist) : "";
@@ -146,7 +171,7 @@ export function buildWebPrompt(
     sections.push(`[INSTRUCTIONS FROM CLIENT]\n${body.instructions.trim()}`);
   }
 
-  const flattenedInput = flattenInput(input).trim();
+  const flattenedInput = flattenInput(input, { compactDeveloper }).trim();
   if (!flattenedInput) {
     throw new Error("Responses request does not contain usable text input.");
   }
@@ -221,6 +246,17 @@ export function createResponse(body, text, ids = createIds(), status = "complete
   const response = baseResponse(body, ids, status);
   if (status === "completed") response.output = [messageItem(text, ids.messageId)];
   return response;
+}
+
+export function streamFailureEvent(body, error, ids, sequenceNumber = 0) {
+  const message = error instanceof Error ? error.message : String(error);
+  const response = baseResponse(body, ids, "failed");
+  response.error = { code: "web_bridge_error", message };
+  return {
+    type: "response.failed",
+    response,
+    sequence_number: sequenceNumber,
+  };
 }
 
 function functionCallItem(result, ids, status = "completed") {

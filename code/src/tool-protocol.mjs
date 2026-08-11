@@ -41,6 +41,25 @@ function selectableTools(tools, allowlistValue) {
   ];
 }
 
+function shortened(value, limit) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (text.length <= limit) return text;
+  return `${text.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
+}
+
+function compactSchema(value, key = "") {
+  if (Array.isArray(value)) return value.map((item) => compactSchema(item));
+  if (!value || typeof value !== "object") {
+    return key === "description" && typeof value === "string" ? shortened(value, 240) : value;
+  }
+  const dropped = new Set(["title", "examples", "example", "default", "deprecated", "readOnly", "writeOnly"]);
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([childKey]) => !dropped.has(childKey))
+      .map(([childKey, childValue]) => [childKey, compactSchema(childValue, childKey)]),
+  );
+}
+
 export function buildToolPromptBlock(tools, allowlistValue) {
   const selected = selectableTools(tools, allowlistValue);
   if (selected.length === 0) return "";
@@ -50,14 +69,14 @@ export function buildToolPromptBlock(tools, allowlistValue) {
       ? {
           type: "custom",
           name: tool.name,
-          description: tool.description ?? "",
-          format: tool.format ?? { type: "text" },
+          description: shortened(tool.description, 480),
+          format: compactSchema(tool.format ?? { type: "text" }),
         }
       : {
           type: "function",
           name: tool.name,
-          description: tool.description ?? "",
-          parameters: tool.parameters ?? { type: "object", properties: {} },
+          description: shortened(tool.description, 480),
+          parameters: compactSchema(tool.parameters ?? { type: "object", properties: {} }),
         },
   );
 
@@ -67,9 +86,14 @@ export function buildToolPromptBlock(tools, allowlistValue) {
   const hasLegacyShell = selected.some(
     (tool) => tool.type === "function" && tool.name === "shell",
   );
-  const hasShellCommand = selected.some(
+  const shellCommandTool = selected.find(
     (tool) => tool.type === "function" && tool.name === "shell_command",
   );
+  const shellCommandField = shellCommandTool?.parameters?.properties?.command
+    ? "command"
+    : shellCommandTool?.parameters?.properties?.cmd
+      ? "cmd"
+      : "command";
 
   return [
     "You are the reasoning model inside a Codex coding-agent client.",
@@ -90,16 +114,16 @@ export function buildToolPromptBlock(tools, allowlistValue) {
           "For the legacy shell tool, put a PowerShell command in the third command array item as a YAML block scalar; Windows paths may use normal single backslashes.",
         ]
       : []),
-    ...(hasShellCommand
+    ...(shellCommandTool
       ? [
-          "For shell_command, pass the command as the schema's cmd string. Use a YAML block scalar for multiline PowerShell and always inspect its exit code and output.",
+          `For shell_command, pass the command as the schema's ${shellCommandField} string. Use a YAML block scalar for multiline PowerShell and always inspect its exit code and output.`,
         ]
       : []),
     "Before sending, silently verify that the complete YAML document parses to one mapping.",
     "Use a tool whenever you need to inspect, create, edit, or test files. Never claim a tool action succeeded until a later TOOL RESULT is present in the conversation input.",
     "Treat a nonzero exit code, traceback, syntax error, invalid patch, or a BRIDGE TOOL STATUS failure marker as failure. Fix the cause before continuing; do not report success from mixed output.",
     "Only use a tool name and argument shape from AVAILABLE TOOLS.",
-    `[AVAILABLE TOOLS]\n${JSON.stringify(compactTools, null, 2)}`,
+    `[AVAILABLE TOOLS]\n${JSON.stringify(compactTools)}`,
   ].join("\n\n");
 }
 
@@ -218,10 +242,15 @@ export function parseWebModelOutput(text, tools, allowlistValue) {
   const allowedFunctionNames = new Set(selectedFunctions.map((tool) => tool.name));
   const allowedCustomNames = new Set(selectedCustom.map((tool) => tool.name));
   const rawText = String(text ?? "");
-  const candidate = extractFirstJsonObject(rawText);
-
   let parsed = null;
-  if (candidate) {
+  const yamlEnvelope = rawText.search(/(?:^|\n)\s*(?:type|kind)\s*:/i);
+  const firstJsonObject = rawText.indexOf("{");
+  if (yamlEnvelope >= 0 && (firstJsonObject < 0 || yamlEnvelope < firstJsonObject)) {
+    parsed = parseYamlMapping(rawText);
+  }
+
+  const candidate = parsed ? null : extractFirstJsonObject(rawText);
+  if (!parsed && candidate) {
     try {
       parsed = parseJsonWithStringRepair(candidate);
     } catch {
@@ -289,7 +318,15 @@ export function parseWebModelOutput(text, tools, allowlistValue) {
     return { kind: "final", text: parsed.text };
   }
 
-  return { kind: "final", text: rawText.trim() };
+  const looksLikeToolCall =
+    /"(?:type|kind)"\s*:\s*"(?:function_call|tool_call|custom_tool_call)"/.test(rawText) ||
+    /(?:^|\n)\s*(?:type|kind)\s*:\s*(?:function_call|tool_call|custom_tool_call)\b/i.test(rawText);
+  return {
+    kind: "final",
+    text: looksLikeToolCall
+      ? "Web bridge rejected a malformed or unavailable tool call instead of exposing it as ordinary text. Please retry the task."
+      : rawText.trim(),
+  };
 }
 
 export function isRetryableWebOutput(text) {
@@ -299,6 +336,9 @@ export function isRetryableWebOutput(text) {
     /\bsomething went wrong\b/i,
     /\bthere was an error (?:generating|producing) (?:a |the )?response\b/i,
     /\bnetwork error\b.*\btry again\b/i,
+    /\bupstream connect error\b.*\bconnection timeout\b/i,
+    /\bgateway time-?out\b/i,
+    /\berror reference number:\s*50[234]\b/i,
     /(?:出了点问题|发生了?错误|生成(?:回复|回答)时出错).*(?:重试|再试)/i,
   ].some((pattern) => pattern.test(normalized));
 }

@@ -72,7 +72,8 @@ try {
 
   $dataPath = Join-Path $homepageRoot "data\publications.json"
   if (-not (Test-Path -LiteralPath $dataPath)) { throw "Homepage data file not found: $dataPath" }
-  $items = @((Get-Content -LiteralPath $dataPath -Raw -Encoding UTF8 | ConvertFrom-Json))
+  $parsedItems = Get-Content -LiteralPath $dataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $items = @($parsedItems)
   $versionObject = [ordered]@{
     label = $versionLabel
     date = [string]$config.date
@@ -83,6 +84,11 @@ try {
     release = ""
     doi = ""
   }
+  $existingItem = (@($items | Where-Object { [string]$_.slug -eq $slug }) | Select-Object -First 1)
+  $existingVersions = if ($null -ne $existingItem) { @($existingItem.versions) } else { @() }
+  $mergedVersions = @($existingVersions | Where-Object { [string]$_.label -ne $versionLabel })
+  $mergedVersions += [pscustomobject]$versionObject
+
   $itemObject = [ordered]@{
     slug = $slug
     category = [string]$config.category
@@ -93,8 +99,8 @@ try {
     summary = [string]$config.summary
     abstract = [string]$config.abstract
     github = $githubUrl
-    discussion = ""
-    versions = @([pscustomobject]$versionObject)
+    discussion = if ($null -ne $existingItem) { [string]$existingItem.discussion } else { "" }
+    versions = $mergedVersions
   }
   $updatedItems = @($items | Where-Object { [string]$_.slug -ne $slug })
   $updatedItems += [pscustomobject]$itemObject

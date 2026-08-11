@@ -1,0 +1,4 @@
+interface:
+  display_name: "Stage-gated Workflow"
+  short_description: "Manual approval gates for coding stages"
+  default_prompt: "Use $stage-gated-workflow to run this task with explicit phase approvals."

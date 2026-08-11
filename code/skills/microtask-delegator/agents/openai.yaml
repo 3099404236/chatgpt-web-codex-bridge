@@ -1,0 +1,4 @@
+interface:
+  display_name: "Microtask Delegator"
+  short_description: "Delegate tiny verified tasks to OMP"
+  default_prompt: "Use $microtask-delegator to prepare and verify one small optional OMP task."

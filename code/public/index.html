@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Codex Web 工作台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <aside>
+    <div class="brand"><span class="pulse"></span><div><strong>Codex Web</strong><small>本机工作台</small></div></div>
+    <nav id="workspaces"></nav>
+  </aside>
+  <main>
+    <header><div><p class="eyebrow">持久化任务</p><h1 id="title">请选择一个任务</h1><p id="meta"></p></div><div id="status" class="status">等待任务</div></header>
+    <section id="empty" class="empty"><h2>还没有任务</h2><p>在任意 VS Code 目录运行 <code>codex-web</code>，任务会出现在左侧。</p></section>
+    <section id="timeline" class="timeline"></section>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
+

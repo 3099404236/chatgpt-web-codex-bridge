@@ -35,7 +35,7 @@
         },
         "approvals": null
       },
-      "include_skills_usage_instructions": false,
+      "include_skills_usage_instructions": true,
       "supports_reasoning_summaries": false,
       "supports_reasoning_summary_parameter": false,
       "default_reasoning_summary": "none",

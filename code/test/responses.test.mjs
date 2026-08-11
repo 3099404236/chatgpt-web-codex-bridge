@@ -7,6 +7,7 @@ import {
   createResponse,
   flattenInput,
   streamFinishEvents,
+  streamFailureEvent,
   streamCustomToolCallFinishEvents,
   streamStartEvents,
   streamToolCallFinishEvents,
@@ -53,6 +54,28 @@ test("builds a compact continuation prompt for the same web chat", () => {
   assert.doesNotMatch(prompt, /large repeated instructions|old input|AVAILABLE TOOLS/);
 });
 
+test("compacts a long Codex developer policy without removing user input or tools", () => {
+  const longPolicy = `internal desktop policy ${"x".repeat(12_000)}`;
+  const prompt = buildWebPrompt({
+    input: [
+      { role: "developer", content: longPolicy },
+      { role: "user", content: "inspect app.py and run its tests" },
+    ],
+    tools: [
+      {
+        type: "function",
+        name: "shell_command",
+        description: "Run a command",
+        parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      },
+    ],
+  });
+  assert.match(prompt, /CLIENT AGENT POLICY/);
+  assert.match(prompt, /shell_command/);
+  assert.match(prompt, /inspect app\.py and run its tests/);
+  assert.ok(prompt.length < 5_000, `expected compact prompt, got ${prompt.length}`);
+});
+
 test("creates a completed Responses object", () => {
   const response = createResponse({ model: "chatgpt-web" }, "answer");
   assert.equal(response.object, "response");
@@ -76,6 +99,16 @@ test("creates a coherent minimal SSE event sequence", () => {
     "response.output_item.done",
     "response.completed",
   ]);
+});
+
+test("creates a terminal response.failed event", () => {
+  const body = { model: "chatgpt-web", stream: true };
+  const started = streamStartEvents(body);
+  const failed = streamFailureEvent(body, new Error("browser target closed"), started.ids, started.nextSequence);
+  assert.equal(failed.type, "response.failed");
+  assert.equal(failed.response.status, "failed");
+  assert.equal(failed.response.error.code, "web_bridge_error");
+  assert.match(failed.response.error.message, /target closed/);
 });
 
 test("creates a streaming function call event sequence", () => {
