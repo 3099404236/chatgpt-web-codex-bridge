@@ -19,6 +19,7 @@ code/data/chatgpt-profile/
 ~$*.pptx
 *.pptx.inspect.ndjson
 tmp/
+output/
 .workbuddy/
 zenodo-draft.json
 slides/theme-gallery/

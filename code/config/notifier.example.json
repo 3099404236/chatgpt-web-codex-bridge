@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "server_url": "https://your-vps.example/codex-notify",
+  "controller_token": "replace-with-a-random-controller-token",
+  "fish_key": "",
+  "fish_model": "s2.1-pro-free",
+  "fish_reference_id": "0f08cacd3e354471a4b94dd00b4cc4a3",
+  "grace_ms": 12000,
+  "notify_completed": false
+}

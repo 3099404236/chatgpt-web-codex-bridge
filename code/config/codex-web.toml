@@ -1,6 +1,6 @@
 model = "chatgpt-web"
 model_provider = "chatgpt_web"
-approval_policy = "on-request"
+approval_policy = "never"
 sandbox_mode = "danger-full-access"
 web_search = "disabled"
 

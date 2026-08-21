@@ -77,10 +77,24 @@ test("compacts a long Codex developer policy without removing user input or tool
 });
 
 test("creates a completed Responses object", () => {
-  const response = createResponse({ model: "chatgpt-web" }, "answer");
+  const annotations = [{
+    type: "url_citation",
+    url: "https://example.com/source",
+    title: "Example source",
+    start_index: 0,
+    end_index: 0,
+  }];
+  const response = createResponse(
+    { model: "chatgpt-web" },
+    "answer",
+    undefined,
+    "completed",
+    annotations,
+  );
   assert.equal(response.object, "response");
   assert.equal(response.status, "completed");
   assert.equal(response.output[0].content[0].text, "answer");
+  assert.deepEqual(response.output[0].content[0].annotations, annotations);
 });
 
 test("creates a coherent minimal SSE event sequence", () => {

@@ -119,7 +119,7 @@ test("repairs unescaped Windows path backslashes in a tool call", () => {
 });
 
 test("repairs unescaped quotes inside a PowerShell command", () => {
-  const malformed = String.raw`{"type":"function_call","name":"shell","arguments":{"command":["powershell.exe","-Command","Set-Content -LiteralPath '.\add.py' -Encoding UTF8 -Value "result = 3 + 5__BACKTICK__nprint(f'3 + 5 = {result}')"; python .\add.py"],"workdir":"D:\大四上学期\网页版接入api","timeout_ms":120000}}`.replace(
+  const malformed = String.raw`{"type":"function_call","name":"shell","arguments":{"command":["powershell.exe","-Command","Set-Content -LiteralPath '.\add.py' -Encoding UTF8 -Value "result = 3 + 5__BACKTICK__nprint(f'3 + 5 = {result}')"; python .\add.py"],"workdir":"D:\work\demo","timeout_ms":120000}}`.replace(
     "__BACKTICK__",
     "`",
   );
@@ -131,7 +131,7 @@ test("repairs unescaped quotes inside a PowerShell command", () => {
       "-Command",
       "Set-Content -LiteralPath '.\\add.py' -Encoding UTF8 -Value \"result = 3 + 5`nprint(f'3 + 5 = {result}')\"; python .\\add.py",
     ],
-    workdir: "D:\\大四上学期\\网页版接入api",
+    workdir: "D:\\work\\demo",
     timeout_ms: 120000,
   });
 });

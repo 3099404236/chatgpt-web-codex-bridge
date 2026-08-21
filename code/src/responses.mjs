@@ -193,7 +193,7 @@ export function createIds() {
   };
 }
 
-function messageItem(text, messageId, status = "completed") {
+function messageItem(text, messageId, status = "completed", annotations = []) {
   return {
     id: messageId,
     type: "message",
@@ -201,7 +201,7 @@ function messageItem(text, messageId, status = "completed") {
     role: "assistant",
     content:
       status === "completed"
-        ? [{ type: "output_text", annotations: [], logprobs: [], text }]
+        ? [{ type: "output_text", annotations, logprobs: [], text }]
         : [],
   };
 }
@@ -242,9 +242,9 @@ function baseResponse(body, ids, status = "completed") {
   };
 }
 
-export function createResponse(body, text, ids = createIds(), status = "completed") {
+export function createResponse(body, text, ids = createIds(), status = "completed", annotations = []) {
   const response = baseResponse(body, ids, status);
-  if (status === "completed") response.output = [messageItem(text, ids.messageId)];
+  if (status === "completed") response.output = [messageItem(text, ids.messageId, status, annotations)];
   return response;
 }
 
@@ -305,9 +305,9 @@ export function streamStartEvents(body, ids = createIds()) {
   };
 }
 
-export function streamFinishEvents(body, text, ids, startSequence = 0) {
-  const completedItem = messageItem(text, ids.messageId);
-  const completedResponse = createResponse(body, text, ids, "completed");
+export function streamFinishEvents(body, text, ids, startSequence = 0, annotations = []) {
+  const completedItem = messageItem(text, ids.messageId, "completed", annotations);
+  const completedResponse = createResponse(body, text, ids, "completed", annotations);
   let sequence = startSequence;
   return [
     {
@@ -347,7 +347,7 @@ export function streamFinishEvents(body, text, ids, startSequence = 0) {
       item_id: ids.messageId,
       output_index: 0,
       content_index: 0,
-      part: { type: "output_text", annotations: [], logprobs: [], text },
+      part: { type: "output_text", annotations, logprobs: [], text },
       sequence_number: sequence++,
     },
     {

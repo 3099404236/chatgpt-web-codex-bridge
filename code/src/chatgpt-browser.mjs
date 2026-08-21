@@ -255,6 +255,35 @@ export class ChatGPTBrowser {
     return (await locator.last().innerText()).trim();
   }
 
+  async latestAssistantCitations() {
+    const locator = await this.latestAssistantLocator();
+    const count = await locator.count();
+    if (count === 0) return [];
+    return locator.last().evaluate((node) => {
+      const seen = new Set();
+      return [...node.querySelectorAll("a[href]")].flatMap((anchor) => {
+        try {
+          const parsed = new URL(anchor.href, location.href);
+          if (!["http:", "https:"].includes(parsed.protocol)) return [];
+          if (parsed.hostname === "chatgpt.com" && /^\/c\//.test(parsed.pathname)) return [];
+          parsed.searchParams.delete("utm_source");
+          const url = parsed.toString();
+          if (seen.has(url)) return [];
+          seen.add(url);
+          return [{
+            type: "url_citation",
+            url,
+            title: anchor.getAttribute("aria-label") || anchor.getAttribute("title") || anchor.textContent?.trim() || parsed.hostname,
+            start_index: 0,
+            end_index: 0,
+          }];
+        } catch {
+          return [];
+        }
+      });
+    });
+  }
+
   async visibleGenericErrorText() {
     for (const selector of ERROR_SELECTORS) {
       const locator = this.page.locator(selector);

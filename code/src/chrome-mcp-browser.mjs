@@ -56,6 +56,35 @@ export function parsePages(text) {
   return pages;
 }
 
+function samePageUrl(left, right) {
+  if (!left || !right) return false;
+  try {
+    const a = new URL(left);
+    const b = new URL(right);
+    return a.origin === b.origin && a.pathname.replace(/\/$/, "") === b.pathname.replace(/\/$/, "");
+  } catch {
+    return String(left) === String(right);
+  }
+}
+
+export function conversationIdFromUrl(value) {
+  if (!value) return null;
+  try {
+    const parsed = new URL(String(value), "https://chatgpt.com/");
+    const match = parsed.pathname.match(/^\/c\/([^/?#]+)/i);
+    return match?.[1] ? decodeURIComponent(match[1]).toLowerCase() : null;
+  } catch {
+    const match = String(value).match(/(?:^|\/)c\/([^/?#]+)/i);
+    return match?.[1] ? match[1].toLowerCase() : null;
+  }
+}
+
+function sameConversation(left, right) {
+  const leftId = conversationIdFromUrl(left);
+  const rightId = conversationIdFromUrl(right);
+  return Boolean(leftId && rightId && leftId === rightId);
+}
+
 export function parseEvaluation(text) {
   const source = String(text ?? "");
   const fenced = source.match(/```json\s*([\s\S]*?)```/i);
@@ -86,6 +115,25 @@ export function parseSendButtonUid(snapshot) {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const match = lines[index].match(/\buid=([^\s]+)\s+button\s+"([^"]+)"/i);
     if (match && /send(?: prompt| message)?|submit|发送|提交/i.test(match[2]) && !/disabled/i.test(lines[index])) return match[1];
+  }
+  return null;
+}
+
+export function parseConversationLinkUid(snapshot, conversationUrl) {
+  const expectedId = conversationIdFromUrl(conversationUrl);
+  if (!expectedId) return null;
+  for (const line of String(snapshot ?? "").split(/\r?\n/)) {
+    const link = line.match(/\buid=([^\s]+)\s+link\b/i);
+    const url = line.match(/\burl="([^"]+)"/i);
+    if (link && url && conversationIdFromUrl(url[1]) === expectedId) return link[1];
+  }
+  return null;
+}
+
+export function parseOpenSidebarButtonUid(snapshot) {
+  for (const line of String(snapshot ?? "").split(/\r?\n/)) {
+    const match = line.match(/\buid=([^\s]+)\s+button\s+"([^"]+)"/i);
+    if (match && /open sidebar|show sidebar|expand sidebar|打开侧边栏|展开侧边栏/i.test(match[2])) return match[1];
   }
   return null;
 }
@@ -160,6 +208,10 @@ export function looksLikeConversationUnavailablePage(text) {
   ].some((pattern) => pattern.test(value));
 }
 
+export function isConversationUnavailableAtRoute(expectedUrl, currentUrl, { hasEditor = false, errorText = "" } = {}) {
+  return !hasEditor && sameConversation(expectedUrl, currentUrl) && looksLikeConversationUnavailablePage(errorText);
+}
+
 function conversationUnavailableError(url) {
   const error = new Error(`CHATGPT_CONVERSATION_UNAVAILABLE: ChatGPT reported that the saved conversation cannot be accessed at ${url}.`);
   error.code = "CHATGPT_CONVERSATION_UNAVAILABLE";
@@ -175,22 +227,45 @@ function retryDelays(value, fallback = [30_000, 120_000, 180_000]) {
 }
 
 function isRecoverablePageError(error) {
-  return /selected page has been closed|target closed|session closed|no page selected|detached|disconnected/i.test(
+  return /selected page has been closed|target closed|session closed|no page selected|detached|disconnected|execution context was destroyed|cannot find context with specified id|inspected target navigated or closed|frame was detached|extension rpc ['"](?:send|attach|detach)['"] timed out|protocol error \(runtime\.(?:evaluate|callfunctionon)\).*timed out/i.test(
     error instanceof Error ? error.message : String(error),
   );
 }
 
+function conversationErrorTextBrowserSource() {
+  return `
+    const main = document.querySelector("main, [role='main']");
+    const visible = node => Boolean(node) && node.offsetParent !== null;
+    const explicitConversationErrors = main
+      ? [...main.querySelectorAll("[role='alert'], [data-testid*='error'], [class*='error']")]
+          .filter(visible)
+          .map(node => node.innerText?.trim() || "")
+          .filter(Boolean)
+      : [];
+    const mainText = main?.innerText?.trim() || "";
+    const conversationErrorText = explicitConversationErrors.join("\\n") || (mainText.length <= 600 ? mainText : "");
+  `;
+}
+
 export class ChromeMcpBrowser {
   constructor(options = {}) {
+    this.laneId = options.laneId ?? "browser-1";
+    this.existingPageOffset = Math.max(0, Number(options.existingPageOffset ?? 0));
     this.baseUrl = options.baseUrl ?? process.env.CHATGPT_WEB_URL ?? "https://chatgpt.com/";
     this.requireExisting = options.requireExisting ?? process.env.CHATGPT_REQUIRE_EXISTING_TAB === "1";
     this.answerTimeoutMs = options.answerTimeoutMs ?? 10 * 60 * 1000;
+    this.callTimeoutMs = Math.max(60_000, Number(options.callTimeoutMs ?? process.env.CHROME_MCP_CALL_TIMEOUT_MS ?? 180_000));
     this.inputChunkChars = options.inputChunkChars ?? Number(process.env.BRIDGE_INPUT_CHUNK_CHARS ?? 2000);
     this.staleReloadMs = options.staleReloadMs ?? Number(process.env.BRIDGE_STALE_RELOAD_MS ?? 180_000);
     this.interimRefreshMs = options.interimRefreshMs ?? Number(process.env.BRIDGE_INTERIM_REFRESH_MS ?? 180_000);
     this.interimFailureMs = options.interimFailureMs ?? Number(process.env.BRIDGE_INTERIM_FAILURE_MS ?? 300_000);
+    this.startupReadyTimeoutMs = options.startupReadyTimeoutMs ?? Number(process.env.BRIDGE_LANE_READY_TIMEOUT_MS ?? 30_000);
     this.gatewayRetryDelaysMs = options.gatewayRetryDelaysMs ?? retryDelays(process.env.BRIDGE_GATEWAY_RETRY_DELAYS_MS);
     this.structuredForceStopMs = options.structuredForceStopMs ?? Number(process.env.BRIDGE_STRUCTURED_FORCE_STOP_MS ?? 15_000);
+    this.sidebarScrollAttempts = Math.max(1, Number(options.sidebarScrollAttempts ?? process.env.BRIDGE_SIDEBAR_SCROLL_ATTEMPTS ?? 20));
+    this.sidebarScrollDelayMs = Math.max(0, Number(options.sidebarScrollDelayMs ?? process.env.BRIDGE_SIDEBAR_SCROLL_DELAY_MS ?? 350));
+    this.conversationRestoreTimeoutMs = Math.max(1_000, Number(options.conversationRestoreTimeoutMs ?? process.env.BRIDGE_CONVERSATION_RESTORE_TIMEOUT_MS ?? 20_000));
+    this.transportRecoveryRetries = Math.max(0, Number(options.transportRecoveryRetries ?? process.env.BRIDGE_TRANSPORT_RECOVERY_RETRIES ?? 2));
     this.client = null;
     this.transport = null;
     this.pageId = null;
@@ -199,18 +274,29 @@ export class ChromeMcpBrowser {
     this.startCount = 0;
     this.newChatCount = 0;
     this.conversationSwitchCount = 0;
+    this.sidebarConversationSwitchCount = 0;
+    this.directConversationSwitchCount = 0;
     this.gatewayRecoveryCount = 0;
   }
 
   async call(name, args = {}) {
-    const result = await this.client.callTool({ name, arguments: args });
+    let result;
+    try {
+      result = await this.client.callTool(
+        { name, arguments: args },
+        undefined,
+        { timeout: this.callTimeoutMs },
+      );
+    } catch (error) {
+      throw new Error(`Chrome DevTools MCP ${name} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
     if (result?.isError) throw new Error(resultText(result) || `${name} failed.`);
     return resultText(result);
   }
 
-  async start() {
+  async start(preferredUrl = null) {
     if (this.client) return;
-    this.client = new Client({ name: "chatgpt-web-bridge", version: "0.1.0" });
+    this.client = new Client({ name: `chatgpt-web-bridge-${this.laneId}`, version: "0.2.0" });
     this.transport = new StdioClientTransport({
       command: process.execPath,
       args: [SERVER_BIN, ...chromeConnectionArgs(), "--categoryPerformance=false", "--categoryNetwork=false", "--performanceCrux=false", "--usageStatistics=false"],
@@ -220,7 +306,10 @@ export class ChromeMcpBrowser {
       await this.client.connect(this.transport);
       const listed = await this.call("list_pages");
       const pages = parsePages(listed);
-      const existing = pages.findLast((page) => /^https:\/\/(?:www\.)?chatgpt\.com\//i.test(page.url));
+      const chatGptPages = pages.filter((page) => /^https:\/\/(?:www\.)?chatgpt\.com\//i.test(page.url));
+      const existing =
+        chatGptPages.find((page) => samePageUrl(page.url, preferredUrl)) ??
+        chatGptPages.at(-(this.existingPageOffset + 1));
       if (existing) {
         this.pageId = existing.id;
         this.url = existing.url;
@@ -228,9 +317,16 @@ export class ChromeMcpBrowser {
       } else if (this.requireExisting) {
         throw new Error("No existing ChatGPT tab was found in the connected Chrome profile.");
       } else {
-        await this.call("new_page", { url: this.baseUrl, background: false, timeout: 60_000 });
+        const beforeIds = new Set(pages.map((page) => page.id));
+        await this.call("new_page", {
+          url: this.baseUrl,
+          background: this.existingPageOffset > 0,
+          timeout: 60_000,
+        });
         const refreshed = parsePages(await this.call("list_pages"));
-        const created = refreshed.findLast((page) => /^https:\/\/(?:www\.)?chatgpt\.com\//i.test(page.url));
+        const created = refreshed.findLast((page) =>
+          !beforeIds.has(page.id) && /^https:\/\/(?:www\.)?chatgpt\.com\//i.test(page.url)
+        ) ?? refreshed.findLast((page) => /^https:\/\/(?:www\.)?chatgpt\.com\//i.test(page.url));
         if (!created) throw new Error("Chrome DevTools MCP could not open a ChatGPT tab.");
         this.pageId = created.id;
         this.url = created.url;
@@ -238,6 +334,17 @@ export class ChromeMcpBrowser {
       }
       this.startedAt = new Date().toISOString();
       this.startCount += 1;
+      const readyDeadline = Date.now() + this.startupReadyTimeoutMs;
+      let status = await this.status();
+      while (status === "login_required" && Date.now() < readyDeadline) {
+        await delay(500);
+        status = await this.status();
+      }
+      if (status !== "ready") {
+        throw new Error(
+          `Browser lane ${this.laneId} did not become ready within ${this.startupReadyTimeoutMs} ms (status: ${status}).`,
+        );
+      }
     } catch (error) {
       await this.close().catch(() => {});
       throw new Error(`Unable to attach to existing Chrome. Enable remote debugging at chrome://inspect/#remote-debugging and allow the connection. ${error.message}`);
@@ -246,8 +353,25 @@ export class ChromeMcpBrowser {
 
   async reconnect(preferredUrl) {
     await this.close().catch(() => {});
-    await this.start();
-    if (preferredUrl && this.url !== preferredUrl) await this.navigate(preferredUrl);
+    await this.start(preferredUrl);
+  }
+
+  async ensureSelectedPage(preferredUrl = null) {
+    await this.start(preferredUrl);
+    const pages = parsePages(await this.call("list_pages"));
+    let selected = pages.find((page) => page.id === this.pageId);
+    if (!selected && preferredUrl) {
+      selected = pages.find((page) => samePageUrl(page.url, preferredUrl));
+    }
+    if (!selected) {
+      throw new Error(
+        `The pinned page for ${this.laneId} is unavailable; reconnect this lane before continuing.`,
+      );
+    }
+    this.pageId = selected.id;
+    this.url = selected.url;
+    await this.call("select_page", { pageId: selected.id, bringToFront: false });
+    return selected;
   }
 
   async close() {
@@ -261,6 +385,198 @@ export class ChromeMcpBrowser {
   async evaluate(fn) {
     const text = await this.call("evaluate_script", { function: fn });
     return parseEvaluation(text);
+  }
+
+  async evaluateWithPageRecovery(fn, preferredUrl = null, attempts = 12) {
+    let lastError;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await this.evaluate(fn);
+      } catch (error) {
+        lastError = error;
+        if (!isRecoverablePageError(error) || attempt === attempts - 1) throw error;
+        await delay(250);
+        await this.ensureSelectedPage(preferredUrl).catch(() => {});
+      }
+    }
+    throw lastError;
+  }
+
+  async conversationPageState(conversationUrl) {
+    const state = await this.evaluateWithPageRecovery(`() => {
+      const editor = [...document.querySelectorAll("#prompt-textarea, textarea[data-id='root'], div[contenteditable='true'][data-lexical-editor='true'], div.ProseMirror[contenteditable='true'], textarea[placeholder]")]
+        .find(node => node.offsetParent !== null && !node.disabled);
+      ${conversationErrorTextBrowserSource()}
+      return { url: location.href, hasEditor: Boolean(editor), conversationErrorText };
+    }`, conversationUrl);
+    return {
+      ...state,
+      routeMatches: sameConversation(conversationUrl, state?.url),
+      conversationUnavailable: isConversationUnavailableAtRoute(conversationUrl, state?.url, {
+        hasEditor: state?.hasEditor,
+        errorText: state?.conversationErrorText,
+      }),
+    };
+  }
+
+  async waitForConversationReady(conversationUrl) {
+    const deadline = Date.now() + this.conversationRestoreTimeoutMs;
+    let lastState = { url: this.url, hasEditor: false, routeMatches: sameConversation(conversationUrl, this.url), conversationUnavailable: false };
+    do {
+      lastState = await this.conversationPageState(conversationUrl);
+      this.url = lastState?.url ?? this.url;
+      if (lastState.conversationUnavailable || (lastState.routeMatches && lastState.hasEditor)) return lastState;
+      if (Date.now() < deadline) await delay(250);
+    } while (Date.now() < deadline);
+    return lastState;
+  }
+
+  async openSidebarIfCollapsed() {
+    const snapshot = await this.call("take_snapshot", { verbose: false });
+    const openButtonUid = parseOpenSidebarButtonUid(snapshot);
+    if (openButtonUid) {
+      await this.call("click", { uid: openButtonUid, includeSnapshot: false });
+      if (this.sidebarScrollDelayMs) await delay(this.sidebarScrollDelayMs);
+      return true;
+    }
+    const result = await this.evaluate(`() => {
+      const button = [...document.querySelectorAll("button")].find(node => {
+        if (node.offsetParent === null || node.disabled) return false;
+        const label = ((node.getAttribute("aria-label") || "") + " " + (node.innerText || "")).trim();
+        return /open sidebar|show sidebar|expand sidebar|打开侧边栏|展开侧边栏/i.test(label);
+      });
+      button?.click();
+      return { opened: Boolean(button), url: location.href };
+    }`);
+    if (result?.opened && this.sidebarScrollDelayMs) await delay(this.sidebarScrollDelayMs);
+    return Boolean(result?.opened);
+  }
+
+  async probeSidebarConversation(conversationUrl, mode = "check") {
+    const expectedId = conversationIdFromUrl(conversationUrl);
+    if (!expectedId) return { found: false, canScroll: false };
+    return this.evaluate(`() => {
+      const expectedId = ${JSON.stringify(expectedId)};
+      const conversationId = value => {
+        try {
+          return new URL(value, location.href).pathname.match(/^\\/c\\/([^/?#]+)/i)?.[1]?.toLowerCase() || null;
+        } catch {
+          return null;
+        }
+      };
+      const visible = node => Boolean(node) && node.offsetParent !== null;
+      const allConversationAnchors = [...document.querySelectorAll("a[href]")]
+        .filter(anchor => conversationId(anchor.href));
+      const sidebarHosts = [...document.querySelectorAll("nav, aside, [data-testid*='sidebar'], [aria-label*='history' i], [aria-label*='聊天' i]")]
+        .filter(visible);
+      const sidebarAnchors = allConversationAnchors.filter(anchor =>
+        sidebarHosts.some(host => host.contains(anchor))
+      );
+      const anchors = sidebarAnchors.length ? sidebarAnchors : allConversationAnchors;
+      const target = anchors.find(anchor => conversationId(anchor.href) === expectedId);
+      if (target) {
+        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+        return {
+          found: true,
+          href: target.href,
+          title: target.getAttribute("aria-label") || target.getAttribute("title") || target.innerText?.trim() || "",
+          url: location.href,
+        };
+      }
+
+      const scrollCandidates = [];
+      for (const anchor of anchors) {
+        for (let node = anchor.parentElement; node && node !== document.body; node = node.parentElement) {
+          if (node.scrollHeight > node.clientHeight + 8) scrollCandidates.push(node);
+        }
+      }
+      for (const host of sidebarHosts) {
+        if (host.scrollHeight > host.clientHeight + 8) scrollCandidates.push(host);
+        for (const node of host.querySelectorAll("*")) {
+          if (node.scrollHeight > node.clientHeight + 8) scrollCandidates.push(node);
+        }
+      }
+      const uniqueCandidates = [...new Set(scrollCandidates)].filter(visible);
+      const scroller = uniqueCandidates.sort((left, right) =>
+        (right.scrollHeight - right.clientHeight) - (left.scrollHeight - left.clientHeight)
+      )[0] || null;
+
+      if (${JSON.stringify(mode)} === "restore") {
+        const saved = globalThis.__codexBridgeSidebarScroll;
+        if (saved?.node?.isConnected) saved.node.scrollTop = saved.top;
+        delete globalThis.__codexBridgeSidebarScroll;
+        return { found: false, restored: Boolean(saved?.node?.isConnected), url: location.href };
+      }
+      if (!scroller) return { found: false, canScroll: false, url: location.href };
+      if (${JSON.stringify(mode)} === "reset") {
+        globalThis.__codexBridgeSidebarScroll = { node: scroller, top: scroller.scrollTop };
+        scroller.scrollTop = 0;
+        return { found: false, canScroll: true, reset: true, url: location.href };
+      }
+      if (${JSON.stringify(mode)} === "advance") {
+        const before = scroller.scrollTop;
+        const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        scroller.scrollTop = Math.min(maximum, before + Math.max(420, scroller.clientHeight * 0.85));
+        return {
+          found: false,
+          canScroll: maximum > 0,
+          didScroll: scroller.scrollTop > before + 1,
+          atEnd: scroller.scrollTop >= maximum - 1,
+          url: location.href,
+        };
+      }
+      return { found: false, canScroll: true, url: location.href };
+    }`);
+  }
+
+  async clickSidebarConversation(conversationUrl) {
+    if (this.sidebarScrollDelayMs) await delay(Math.min(150, this.sidebarScrollDelayMs));
+    const snapshot = await this.call("take_snapshot", { verbose: false });
+    const uid = parseConversationLinkUid(snapshot, conversationUrl);
+    let clicked = false;
+    if (uid) {
+      try {
+        await this.call("click", { uid, includeSnapshot: false });
+        clicked = true;
+      } catch {}
+    }
+    if (!clicked) {
+      const expectedId = conversationIdFromUrl(conversationUrl);
+      const result = await this.evaluate(`() => {
+        const expectedId = ${JSON.stringify(expectedId)};
+        const anchor = [...document.querySelectorAll("a[href]")].find(node => {
+          try { return new URL(node.href, location.href).pathname.match(/^\\/c\\/([^/?#]+)/i)?.[1]?.toLowerCase() === expectedId; }
+          catch { return false; }
+        });
+        anchor?.click();
+        return { clicked: Boolean(anchor), url: location.href };
+      }`);
+      clicked = Boolean(result?.clicked);
+    }
+    if (!clicked) return false;
+    const state = await this.waitForConversationReady(conversationUrl);
+    if (state.conversationUnavailable) throw conversationUnavailableError(state.url);
+    return Boolean(state.routeMatches);
+  }
+
+  async restoreConversationFromSidebar(conversationUrl) {
+    if (!conversationIdFromUrl(conversationUrl)) return false;
+    await this.openSidebarIfCollapsed();
+    let state = await this.probeSidebarConversation(conversationUrl, "check");
+    if (state?.found) return this.clickSidebarConversation(conversationUrl);
+
+    await this.probeSidebarConversation(conversationUrl, "reset");
+    if (this.sidebarScrollDelayMs) await delay(this.sidebarScrollDelayMs);
+    for (let attempt = 0; attempt <= this.sidebarScrollAttempts; attempt += 1) {
+      state = await this.probeSidebarConversation(conversationUrl, "check");
+      if (state?.found) return this.clickSidebarConversation(conversationUrl);
+      if (attempt === this.sidebarScrollAttempts) break;
+      const advanced = await this.probeSidebarConversation(conversationUrl, "advance");
+      if (!advanced?.canScroll || !advanced?.didScroll) break;
+      if (this.sidebarScrollDelayMs) await delay(this.sidebarScrollDelayMs);
+    }
+    await this.probeSidebarConversation(conversationUrl, "restore").catch(() => {});
+    return false;
   }
 
   async status() {
@@ -299,6 +615,8 @@ export class ChromeMcpBrowser {
     } catch {}
     return {
       mode: "existing-chrome-mcp",
+      laneId: this.laneId,
+      existingPageOffset: this.existingPageOffset,
       status,
       url: this.url,
       pageId: this.pageId,
@@ -307,6 +625,8 @@ export class ChromeMcpBrowser {
       startCount: this.startCount,
       newChatCount: this.newChatCount,
       conversationSwitchCount: this.conversationSwitchCount,
+      sidebarConversationSwitchCount: this.sidebarConversationSwitchCount,
+      directConversationSwitchCount: this.directConversationSwitchCount,
       gatewayRecoveryCount: this.gatewayRecoveryCount,
     };
   }
@@ -314,20 +634,45 @@ export class ChromeMcpBrowser {
   async navigate(url) {
     await this.call("navigate_page", { type: "url", url, timeout: 60_000 });
     this.url = url;
+    const state = await this.evaluateWithPageRecovery(`() => ({ url: location.href })`, url);
+    this.url = state?.url ?? this.url;
+    return this.url;
   }
 
-  async selectConversation({ newChat = true, conversationUrl } = {}) {
+  async selectConversationOnce({ newChat = true, conversationUrl } = {}) {
+    if (newChat) {
+      this.newChatCount += 1;
+      if (!samePageUrl(this.url, this.baseUrl)) await this.navigate(this.baseUrl);
+      return;
+    }
+    if (!conversationUrl || sameConversation(this.url, conversationUrl)) return;
+
+    if (await this.restoreConversationFromSidebar(conversationUrl)) {
+      this.conversationSwitchCount += 1;
+      this.sidebarConversationSwitchCount += 1;
+      return;
+    }
+
+    await this.navigate(conversationUrl);
+    const state = await this.waitForConversationReady(conversationUrl);
+    if (state.conversationUnavailable) throw conversationUnavailableError(state.url);
+    if (!state.routeMatches) {
+      const error = new Error(`CHATGPT_CONVERSATION_RESTORE_FAILED: ChatGPT did not remain on the saved conversation ${conversationUrl}; current page is ${state.url ?? this.url}.`);
+      error.code = "CHATGPT_CONVERSATION_RESTORE_FAILED";
+      throw error;
+    }
+    this.conversationSwitchCount += 1;
+    this.directConversationSwitchCount += 1;
+  }
+
+  async selectConversation(options = {}) {
     try {
-      if (newChat) {
-        this.newChatCount += 1;
-        if (this.url !== this.baseUrl) await this.navigate(this.baseUrl);
-      } else if (conversationUrl && this.url !== conversationUrl) {
-        await this.navigate(conversationUrl);
-        this.conversationSwitchCount += 1;
-      }
+      return await this.selectConversationOnce(options);
     } catch (error) {
       if (!isRecoverablePageError(error)) throw error;
-      await this.reconnect(newChat ? this.baseUrl : conversationUrl);
+      const preferredUrl = options.newChat === false ? options.conversationUrl : this.baseUrl;
+      await this.reconnect(preferredUrl);
+      return this.selectConversationOnce(options);
     }
   }
 
@@ -346,6 +691,35 @@ export class ChromeMcpBrowser {
     await this.call("navigate_page", { type: "reload", ignoreCache: false, timeout: 60_000 });
   }
 
+  async latestAssistantCitations() {
+    return this.evaluate(`() => {
+      const assistantSelector = "[data-message-author-role='assistant'], article[data-turn='assistant'], [data-testid^='conversation-turn-'] .markdown";
+      const node = [...document.querySelectorAll(assistantSelector)].at(-1);
+      if (!node) return [];
+      const seen = new Set();
+      return [...node.querySelectorAll("a[href]")].flatMap(anchor => {
+        try {
+          const parsed = new URL(anchor.href, location.href);
+          if (!["http:", "https:"].includes(parsed.protocol)) return [];
+          if (parsed.hostname === "chatgpt.com" && /^\\/c\\//.test(parsed.pathname)) return [];
+          parsed.searchParams.delete("utm_source");
+          const url = parsed.toString();
+          if (seen.has(url)) return [];
+          seen.add(url);
+          return [{
+            type: "url_citation",
+            url,
+            title: anchor.getAttribute("aria-label") || anchor.getAttribute("title") || anchor.textContent?.trim() || parsed.hostname,
+            start_index: 0,
+            end_index: 0,
+          }];
+        } catch {
+          return [];
+        }
+      });
+    }`);
+  }
+
   async ask(prompt, {
     signal,
     newChat = true,
@@ -359,7 +733,14 @@ export class ChromeMcpBrowser {
       prompt.includes("fenced YAML response protocol already established") ||
       prompt.includes("[UPDATED TOOL PROTOCOL]")
     );
-    await this.start();
+    await this.start(newChat ? null : conversationUrl);
+    try {
+      await this.ensureSelectedPage(newChat ? null : conversationUrl);
+    } catch (error) {
+      if (!isRecoverablePageError(error) && !/pinned page/i.test(error.message)) throw error;
+      await this.reconnect(newChat ? this.baseUrl : conversationUrl);
+      await this.ensureSelectedPage(newChat ? null : conversationUrl);
+    }
     if (await this.status() === "disconnected") {
       await this.reconnect(newChat ? this.baseUrl : conversationUrl);
     }
@@ -372,7 +753,7 @@ export class ChromeMcpBrowser {
     let editorReloaded = false;
     let gatewayReloads = gatewayRetries;
     while (!editorReady && Date.now() < editorDeadline) {
-      const check = await this.evaluate(`() => {
+      const check = await this.evaluateWithPageRecovery(`() => {
         const editor = [...document.querySelectorAll(${JSON.stringify(promptSelector)})]
           .find(node => node.offsetParent !== null && !node.disabled);
         const stopSelector = "button[data-testid='stop-button'], button[aria-label='Stop answering'], button[aria-label='Stop streaming'], button[aria-label='Stop generating'], button[aria-label*='停止']";
@@ -397,11 +778,15 @@ export class ChromeMcpBrowser {
           "you don't have access to this conversation",
           "you don\u2019t have access to this conversation",
         ].some(marker => pageText.includes(marker));
-        return { ready: Boolean(editor) && !generating, hasEditor: Boolean(editor), generating, gatewayError, conversationUnavailable, url: location.href };
-      }`);
+        ${conversationErrorTextBrowserSource()}
+        return { ready: Boolean(editor) && !generating, hasEditor: Boolean(editor), generating, gatewayError, conversationErrorText, url: location.href };
+      }`, conversationUrl);
       editorReady = Boolean(check?.ready);
       this.url = check?.url ?? this.url;
-      if (check?.conversationUnavailable) throw conversationUnavailableError(this.url);
+      if (isConversationUnavailableAtRoute(conversationUrl, this.url, {
+        hasEditor: check?.hasEditor,
+        errorText: check?.conversationErrorText,
+      })) throw conversationUnavailableError(this.url);
       if (check?.gatewayError) {
         if (gatewayReloads >= this.gatewayRetryDelaysMs.length) {
           throw new Error(`ChatGPT gateway remained unavailable after ${gatewayReloads} same-conversation recovery attempts at ${this.url}.`);
@@ -499,6 +884,7 @@ export class ChromeMcpBrowser {
     let sawNew = false;
     let lastProgressAt = Date.now();
     let reloadCount = 0;
+    let transportRecoveryCount = 0;
     let interimReloadedAt = 0;
     while (Date.now() < deadline) {
       if (signal?.aborted) {
@@ -542,27 +928,36 @@ export class ChromeMcpBrowser {
             "you don't have access to this conversation",
             "you don\u2019t have access to this conversation",
           ].some(marker => pageText.includes(marker));
+          ${conversationErrorTextBrowserSource()}
           return {
             count: nodes.length,
             text,
             generating,
             alert,
             gatewayError,
-            conversationUnavailable,
+            conversationErrorText,
             hasEditor: Boolean(editor),
             composerIdle: Boolean(editor) && Boolean(voiceButton) && !generating,
             url: location.href,
           };
         }`);
       } catch (error) {
-        if (!isRecoverablePageError(error) || reloadCount > 0) throw error;
-        reloadCount += 1;
-        await this.reconnect(this.url ?? conversationUrl);
+        if (!isRecoverablePageError(error) || transportRecoveryCount >= this.transportRecoveryRetries) throw error;
+        transportRecoveryCount += 1;
+        const recoveryUrl = conversationUrl ?? this.url;
+        await delay(Math.min(1_000, 250 * transportRecoveryCount), signal);
+        await this.reconnect(recoveryUrl);
+        if (conversationIdFromUrl(recoveryUrl)) {
+          await this.selectConversation({ newChat: false, conversationUrl: recoveryUrl });
+        }
         lastProgressAt = Date.now();
         continue;
       }
       this.url = snapshot?.url ?? this.url;
-      if (snapshot?.conversationUnavailable) throw conversationUnavailableError(this.url);
+      if (isConversationUnavailableAtRoute(conversationUrl, this.url, {
+        hasEditor: snapshot?.hasEditor,
+        errorText: snapshot?.conversationErrorText,
+      })) throw conversationUnavailableError(this.url);
       if (snapshot?.gatewayError) {
         if (gatewayReloads >= this.gatewayRetryDelaysMs.length) {
           throw new Error(`ChatGPT gateway remained unavailable after ${gatewayReloads} same-conversation recovery attempts at ${this.url}.`);
@@ -598,6 +993,41 @@ export class ChromeMcpBrowser {
         snapshot?.hasEditor &&
         stableForMs >= this.structuredForceStopMs;
       const pageIdle = Boolean(snapshot?.composerIdle || idleFallback);
+      if (
+        structuredOutputRequired &&
+        sawNew &&
+        lastText &&
+        stable &&
+        !interimPlaceholder &&
+        pageIdle &&
+        !structuredComplete
+      ) {
+        const copiedText = await this.evaluate(`async () => {
+          const assistants = [...document.querySelectorAll("[data-message-author-role='assistant']")];
+          const assistant = assistants.at(-1);
+          if (!assistant) return "";
+          const copyButton = [...assistant.querySelectorAll("button")].reverse().find((button) =>
+            /copy/i.test(
+              [
+                button.getAttribute("aria-label") || "",
+                button.getAttribute("title") || "",
+                button.innerText || ""
+              ].join(" ")
+            )
+          );
+          if (!copyButton) return "";
+          copyButton.click();
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          try {
+            return await navigator.clipboard.readText();
+          } catch {
+            return "";
+          }
+        }`).catch(() => "");
+        if (copiedText && looksCompleteStructuredOutput(copiedText)) {
+          return copiedText;
+        }
+      }
       const completionReady = structuredOutputRequired
         ? structuredComplete && pageIdle
         : pageIdle;
@@ -628,11 +1058,64 @@ export class ChromeMcpBrowser {
       }
       await delay(500);
     }
-    throw new Error("Timed out before ChatGPT produced a detectable assistant message.");
-  }
+    const timeoutDiagnostic = await this.evaluate(`() => {
+      const assistantSelector = "[data-message-author-role='assistant'], article[data-turn='assistant'], [data-testid^='conversation-turn-'] .markdown";
+      const stopSelector = "button[data-testid='stop-button'], button[aria-label='Stop answering'], button[aria-label='Stop streaming'], button[aria-label='Stop generating'], button[aria-label*='停止']";
+      const nodes = [...document.querySelectorAll(assistantSelector)];
+      const text = nodes.at(-1)?.innerText?.trim() || "";
+      const editor = [...document.querySelectorAll("#prompt-textarea, textarea[data-id='root'], div[contenteditable='true'][data-lexical-editor='true']")]
+        .find(node => node.offsetParent !== null && !node.disabled);
+      const voiceButton = [...document.querySelectorAll("button")]
+        .find(node =>
+          node.offsetParent !== null &&
+          /start voice|voice mode|语音/i.test(
+            (node.getAttribute("aria-label") || "") + " " + (node.innerText || "")
+          )
+        );
+      const generating = [...document.querySelectorAll(stopSelector)]
+        .some(node => node.offsetParent !== null);
+      return {
+        count: nodes.length,
+        textLength: text.length,
+        textTail: text.slice(-300),
+        generating,
+        hasEditor: Boolean(editor),
+        composerIdle: Boolean(editor) && Boolean(voiceButton) && !generating,
+        url: location.href,
+      };
+    }`).catch((error) => ({
+      diagnosticError: error instanceof Error ? error.message : String(error),
+    }));
+
+    const timeoutState = {
+      beforeCount: submitted.beforeCount,
+      beforeTextLength: submitted.beforeText?.length ?? 0,
+      count: timeoutDiagnostic?.count ?? null,
+      textLength: timeoutDiagnostic?.textLength ?? null,
+      textTail: timeoutDiagnostic?.textTail ?? "",
+      sawNew,
+      generating: timeoutDiagnostic?.generating ?? null,
+      hasEditor: timeoutDiagnostic?.hasEditor ?? null,
+      composerIdle: timeoutDiagnostic?.composerIdle ?? null,
+      stableForMs: stableSince ? Date.now() - stableSince : 0,
+      structuredComplete: structuredOutputRequired
+        ? looksCompleteStructuredOutput(lastText)
+        : null,
+      interimPlaceholder: looksLikeInterimPlaceholder(lastText),
+      url: timeoutDiagnostic?.url ?? this.url,
+      diagnosticError: timeoutDiagnostic?.diagnosticError ?? null,
+    };
+    console.error(
+      `[chrome-mcp-browser] assistant detection timeout ${JSON.stringify(timeoutState)}`,
+    );
+    throw new Error(
+      `Timed out before ChatGPT produced a detectable assistant message. Diagnostic: ${JSON.stringify(timeoutState)}`,
+    );
+ }
 
   async retryLast({ signal, expectStructuredOutput } = {}) {
     if (signal?.aborted) throw signal.reason;
+    await this.ensureSelectedPage(this.url);
     const value = await this.evaluate(`async () => {
       const button = [...document.querySelectorAll("button")].reverse().find(node => /retry|regenerate|try again|重试|重新生成/i.test(node.innerText || node.getAttribute("aria-label") || ""));
       if (!button) throw new Error("No Retry or Regenerate button was found.");

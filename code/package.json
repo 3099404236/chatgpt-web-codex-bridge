@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-web-responses-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Experimental local bridge that presents ChatGPT web as a minimal Responses API provider for Codex.",
@@ -8,7 +8,7 @@
     "start": "node src/server.mjs",
     "supervisor": "node src/supervisor.mjs",
     "test": "node --test",
-    "check": "node --check src/server.mjs && node --check src/chatgpt-browser.mjs && node --check src/chrome-mcp-browser.mjs && node --check src/responses.mjs && node --check src/tool-protocol.mjs && node --check src/state-store.mjs && node --check src/omp-worker.mjs && node --check src/supervisor.mjs && node --check src/workflow-mcp.mjs && node --check src/app-server-proxy.mjs && node --check scripts/apply-patch-fallback.mjs"
+    "check": "node --check src/server.mjs && node --check src/browser-lane-pool.mjs && node --check src/chatgpt-browser.mjs && node --check src/chrome-mcp-browser.mjs && node --check src/observer-service.mjs && node --check src/responses.mjs && node --check src/tool-protocol.mjs && node --check src/state-store.mjs && node --check src/attention-notifier.mjs && node --check src/omp-worker.mjs && node --check src/supervisor.mjs && node --check src/workflow-mcp.mjs && node --check src/app-server-proxy.mjs && node --check scripts/apply-patch-fallback.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
